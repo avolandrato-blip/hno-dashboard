@@ -22,7 +22,7 @@ type GenericRow = {
 };
 type DashboardData = {
   fileName: string; sheetNames: string[]; weekly: WeeklyRow[]; queues: QueueRow[];
-  generic: GenericRow[]; missing: string[]; loadedAt: Date; genericSheet?: string;
+  generic: GenericRow[]; missing: string[]; loadedAt: Date; genericSheet?: string; weeklySource?: string;
 };
 type Indexes = Record<string, number>;
 
@@ -105,6 +105,95 @@ function readQueues(rows: CellValue[][]): QueueRow[] {
     return [{ name, received, answered, lost: lost ?? Math.max(received - answered, 0), rate: rate ?? (received ? answered / received : null) }];
   });
 }
+function isoWeekKey(value: CellValue): string {
+  const match = dateText(value).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7) + 3);
+  const isoYear = date.getUTCFullYear();
+  const firstThursday = new Date(Date.UTC(isoYear, 0, 4));
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - ((firstThursday.getUTCDay() + 6) % 7) + 3);
+  const week = 1 + Math.round((date.getTime() - firstThursday.getTime()) / 604_800_000);
+  return `${isoYear}-S${String(week).padStart(2, '0')}`;
+}
+function emptyWeek(week: string): WeeklyRow {
+  return { week, start: '', received: 0, answered: 0, lost: 0, answerRate: null, csat: null, csatCount: 0, ratings: [0, 0, 0, 0, 0] };
+}
+function readSourceCalls(rows: CellValue[][]): { weekly: WeeklyRow[]; queues: QueueRow[] } {
+  const hr = findHeader(rows, ['Jour', 'Appels reçus']);
+  if (hr < 0) return { weekly: [], queues: [] };
+  const ix = indexes(rows[hr]);
+  const dateIx = column(ix, 'Jour');
+  const receivedIx = column(ix, 'Appels reçus');
+  const answeredIx = column(ix, 'Appels répondus', 'Appels décrochés');
+  const fileIx = column(ix, 'Files');
+  if (dateIx < 0 || receivedIx < 0 || answeredIx < 0) return { weekly: [], queues: [] };
+
+  const weeks = new Map<string, WeeklyRow>();
+  const files = new Map<string, { received: number; answered: number }>();
+  for (const row of rows.slice(hr + 1)) {
+    const week = isoWeekKey(get(row, dateIx));
+    if (!week) continue;
+    const received = asNumber(get(row, receivedIx));
+    const answered = asNumber(get(row, answeredIx));
+    if (received === null && answered === null) continue;
+    const current = weeks.get(week) ?? emptyWeek(week);
+    current.received += received ?? 0;
+    current.answered += answered ?? 0;
+    weeks.set(week, current);
+
+    const name = asText(get(row, fileIx));
+    if (name) {
+      const total = files.get(name) ?? { received: 0, answered: 0 };
+      total.received += received ?? 0;
+      total.answered += answered ?? 0;
+      files.set(name, total);
+    }
+  }
+  const weekly = [...weeks.values()].sort((a, b) => a.week.localeCompare(b.week)).map((row) => ({
+    ...row,
+    lost: Math.max(row.received - row.answered, 0),
+    answerRate: row.received ? row.answered / row.received : null,
+  }));
+  const queues = [...files.entries()].map(([name, total]) => ({
+    name, ...total, lost: Math.max(total.received - total.answered, 0),
+    rate: total.received ? total.answered / total.received : null,
+  }));
+  return { weekly, queues };
+}
+function applyRawCsat(weekly: WeeklyRow[], rows: CellValue[][]): WeeklyRow[] {
+  const hr = findHeader(rows, ['Date fin (+00:00 GMT)', 'Enquête valide']);
+  if (hr < 0) return weekly;
+  const ix = indexes(rows[hr]);
+  const dateIx = column(ix, 'Date fin (+00:00 GMT)', 'Date de Réponse (+00:00 GMT)');
+  const scoreIx = column(ix, 'Q1_ETO_Satisfaction du contact', 'Note', 'CSAT');
+  const validIx = column(ix, 'Enquête valide');
+  if (dateIx < 0 || scoreIx < 0 || validIx < 0) return weekly;
+
+  const scores = new Map<string, { sum: number; count: number; ratings: number[] }>();
+  for (const row of rows.slice(hr + 1)) {
+    const valid = norm(get(row, validIx));
+    if (!['oui', 'yes', 'true', '1'].includes(valid)) continue;
+    const score = asNumber(get(row, scoreIx));
+    const week = isoWeekKey(get(row, dateIx));
+    if (!week || score === null || score < 1 || score > 5 || !Number.isInteger(score)) continue;
+    const total = scores.get(week) ?? { sum: 0, count: 0, ratings: [0, 0, 0, 0, 0] };
+    total.sum += score;
+    total.count += 1;
+    total.ratings[5 - score] += 1;
+    scores.set(week, total);
+  }
+  if (!scores.size) return weekly;
+  const result = new Map(weekly.map((row) => [row.week, row]));
+  for (const [week, score] of scores) {
+    const row = result.get(week) ?? emptyWeek(week);
+    row.csat = score.sum / score.count;
+    row.csatCount = score.count;
+    row.ratings = score.ratings as WeeklyRow['ratings'];
+    result.set(week, row);
+  }
+  return [...result.values()].sort((a, b) => a.week.localeCompare(b.week));
+}
 function readGeneric(rows: CellValue[][]): GenericRow[] {
   let hr = -1;
   const max = Math.min(rows.length, 50);
@@ -145,9 +234,17 @@ async function parseWorkbook(file: File): Promise<DashboardData> {
   const names: string[] = metadata.SheetNames ?? [];
   if (!names.length) throw new Error('Aucune feuille Excel lisible dans ce fichier.');
   const known = ['Synthèse_hebdo', 'Synthèse Files H3'].filter((n) => names.includes(n));
+  const callSourceName = names.find((n) => norm(n) === norm('H3 Données_parAgent'))
+    ?? names.find((n) => norm(n) === norm('H3 Donnée'));
+  const csatSourceName = names.find((n) => norm(n) === 'csat');
   const rawNames = /detail|détail|donnee|donnée|donnees|données|connexion|activite|activité|evaluation auto/i;
-  const genericName = names.find((n) => !rawNames.test(n) && !known.includes(n)) ?? names[0];
-  const selected = known.length ? known : [genericName];
+  const genericName = names.find((n) => !rawNames.test(n) && !known.includes(n) && n !== callSourceName && n !== csatSourceName) ?? names[0];
+  const selected = [...new Set([
+    ...known,
+    ...(callSourceName ? [callSourceName] : []),
+    ...(csatSourceName ? [csatSourceName] : []),
+    ...(!known.length && !callSourceName ? [genericName] : []),
+  ])];
   const wb = XLSX.read(buffer, { type: 'array', sheets: selected, cellDates: true, dense: true, cellFormula: false });
   const rowsFor = (name: string): CellValue[][] => {
     const sheet = wb.Sheets[name];
@@ -164,28 +261,34 @@ async function parseWorkbook(file: File): Promise<DashboardData> {
   const queueHeader = findHeader(queueSource, ['Files', 'Appels reçus']);
   if (queueName && queueHeader < 0) missing.push('Synthèse Files H3 : colonnes Files / Appels reçus absentes.');
   else if (queueName && column(indexes(queueSource[queueHeader]), 'Appels répondus', 'Appels décrochés') < 0) missing.push('Synthèse Files H3 : colonne Appels répondus/décrochés absente.');
-  const weekly = weeklyName ? readWeekly(weeklySource) : [];
-  const queues = queueName ? readQueues(queueSource) : [];
+  const summaryWeekly = weeklyName ? readWeekly(weeklySource) : [];
+  const summaryHasActivity = summaryWeekly.some((row) => row.received > 0 || row.answered > 0);
+  const rawCalls = callSourceName ? readSourceCalls(rowsFor(callSourceName)) : null;
+  const useRawCalls = !!rawCalls?.weekly.length && (rawCalls.weekly.some((row) => row.received > 0 || row.answered > 0) || !summaryHasActivity);
+  let weekly = useRawCalls ? rawCalls.weekly : summaryWeekly;
+  const queues = useRawCalls && rawCalls.queues.length ? rawCalls.queues : queueName ? readQueues(queueSource) : [];
+  if (csatSourceName) weekly = applyRawCsat(weekly, rowsFor(csatSourceName));
+  const weeklySourceLabel = useRawCalls ? callSourceName : weeklyName;
   const expectedWeeks = weeklyHeader < 0 ? 0 : weeklySource.slice(weeklyHeader + 1).filter((r) => /^20\d\d[- ]S\d+/i.test(asText(get(r, column(indexes(weeklySource[weeklyHeader]), 'Semaine'))))).length;
-  if (expectedWeeks > weekly.length) missing.push(`${expectedWeeks - weekly.length} ligne(s) hebdomadaire(s) incomplète(s) ignorée(s).`);
+  if (!useRawCalls && expectedWeeks > weekly.length) missing.push(`${expectedWeeks - weekly.length} ligne(s) hebdomadaire(s) incomplète(s) ignorée(s).`);
   const expectedQueues = queueHeader < 0 ? 0 : queueSource.slice(queueHeader + 1).filter((r) => {
     const ix = indexes(queueSource[queueHeader]);
     const name = asText(get(r, column(ix, 'Files')));
     return name && !norm(name).startsWith('total');
   }).length;
-  if (expectedQueues > queues.length) missing.push(`${expectedQueues - queues.length} ligne(s) de file sans valeurs complètes ignorée(s).`);
+  if (!useRawCalls && expectedQueues > queues.length) missing.push(`${expectedQueues - queues.length} ligne(s) de file sans valeurs complètes ignorée(s).`);
   if (weeklyHeader >= 0) {
     const weeklyIx = indexes(weeklySource[weeklyHeader]);
     if (column(weeklyIx, 'CSAT moyen') < 0 || column(weeklyIx, 'Total notes CSAT') < 0) missing.push('Colonnes CSAT moyen / Total notes CSAT absentes : le CSAT ne peut pas être calculé.');
   }
   let generic: GenericRow[] = [];
-  if (!known.length) generic = readGeneric(rowsFor(genericName));
+  if (!known.length && !useRawCalls) generic = readGeneric(rowsFor(genericName));
   if (!weekly.length && !queues.length && !generic.length) {
     throw new Error(missing.length ? missing.join(' ') : `Aucune table reconnue dans « ${selected.join(', ')} ». Vérifiez qu’il y a une ligne d’en-têtes et des colonnes de date, appels ou CSAT.`);
   }
   if (!weekly.length && !generic.some((r) => r.received !== null || r.answered !== null)) missing.push('Données d’appels non reconnues');
   if (!weekly.some((r) => r.csatCount > 0) && !generic.some((r) => r.csat !== null)) missing.push('CSAT absent ou non calculable');
-  return { fileName: file.name, sheetNames: names, weekly, queues, generic, missing, loadedAt: new Date(), genericSheet: genericName };
+  return { fileName: file.name, sheetNames: names, weekly, queues, generic, missing, loadedAt: new Date(), genericSheet: genericName, weeklySource: weeklySourceLabel };
 }
 
 function MetricCard({ label, value, detail, icon: Icon, tone = 'blue' }: {
@@ -334,17 +437,17 @@ export default function App() {
           {(hasWeekly || hasGeneric) && <article className="chart-card trend-card"><div className="chart-head"><div><h3>Évolution de l’activité</h3><p>Appels présentés et répondus par période</p></div><span className="chart-icon"><Activity size={17} /></span></div>
             <div className="chart-legend"><span><i className="legend-dot dot-navy" /> Présentés</span><span><i className="legend-dot dot-coral" /> Répondus</span></div>
             <ResponsiveContainer width="100%" height={245}><AreaChart data={hasWeekly ? weeksChart : genericChart} margin={{ top: 12, right: 12, left: -16, bottom: 2 }}>
-              <defs><linearGradient id="receivedFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#233d59" stopOpacity={0.16} /><stop offset="95%" stopColor="#233d59" stopOpacity={0.01} /></linearGradient><linearGradient id="answeredFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#d98261" stopOpacity={0.19} /><stop offset="95%" stopColor="#d98261" stopOpacity={0.01} /></linearGradient></defs>
-              <CartesianGrid stroke="#e8edf1" vertical={false} /><XAxis dataKey={hasWeekly ? 'shortWeek' : 'period'} tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: '#8793a0' }} minTickGap={24} /><YAxis tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: '#8793a0' }} /><Tooltip formatter={(v: number, name: string) => [formatNumber(v), name]} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Area type="monotone" dataKey={hasWeekly ? 'received' : 'received'} name="Présentés" stroke="#28435e" strokeWidth={2.3} fill="url(#receivedFill)" /><Area type="monotone" dataKey="answered" name="Répondus" stroke="#d98261" strokeWidth={2.3} fill="url(#answeredFill)" />
+              <defs><linearGradient id="receivedFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#233d59" stopOpacity={0.38} /><stop offset="95%" stopColor="#233d59" stopOpacity={0.03} /></linearGradient><linearGradient id="answeredFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#d98261" stopOpacity={0.42} /><stop offset="95%" stopColor="#d98261" stopOpacity={0.03} /></linearGradient></defs>
+              <CartesianGrid stroke="#e8edf1" vertical={false} /><XAxis dataKey={hasWeekly ? 'shortWeek' : 'period'} tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: '#8793a0' }} minTickGap={24} /><YAxis tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: '#8793a0' }} /><Tooltip formatter={(v: number, name: string) => [formatNumber(v), name]} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Area isAnimationActive={false} type="monotone" dataKey={hasWeekly ? 'received' : 'received'} name="Présentés" stroke="#28435e" strokeWidth={3.5} fill="url(#receivedFill)" dot={{ r: 2.5 }} /><Area isAnimationActive={false} type="monotone" dataKey="answered" name="Répondus" stroke="#d98261" strokeWidth={3.5} fill="url(#answeredFill)" dot={{ r: 2.5 }} />
             </AreaChart></ResponsiveContainer>
           </article>}
-          {hasQueue && <article className="chart-card queue-card"><div className="chart-head"><div><h3>Appels par file</h3><p>Files les plus sollicitées du fichier importé</p></div><span className="chart-icon orange-soft"><Headphones size={17} /></span></div><div className="bar-chart-wrap"><ResponsiveContainer width="100%" height={266}><BarChart data={queueChart} layout="vertical" margin={{ top: 2, right: 14, left: 10, bottom: 2 }} barCategoryGap={9}><CartesianGrid stroke="#e8edf1" horizontal={false} /><XAxis type="number" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} /><YAxis type="category" dataKey="name" width={150} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#657282' }} /><Tooltip formatter={(v: number) => formatNumber(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Bar dataKey="received" name="Présentés" fill="#28435e" radius={[0, 5, 5, 0]} /><Bar dataKey="answered" name="Répondus" fill="#d98261" radius={[0, 5, 5, 0]} /></BarChart></ResponsiveContainer></div></article>}
-          {hasWeekly && <article className="chart-card satisfaction-card"><div className="chart-head"><div><h3>Satisfaction client</h3><p>Répartition des notes valides</p></div><span className="chart-icon gold-soft"><Star size={17} /></span></div>{ratingData.length ? <div className="donut-wrap"><ResponsiveContainer width="58%" height={205}><PieChart><Pie data={ratingData} dataKey="value" nameKey="name" innerRadius={57} outerRadius={82} paddingAngle={3} stroke="none">{ratingData.map((_, i) => <Cell key={i} fill={COLORS[i]} />)}</Pie><Tooltip formatter={(v: number) => formatNumber(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /></PieChart></ResponsiveContainer><div className="rating-legend">{ratingData.map((r, i) => <div key={r.name}><span><i style={{ background: COLORS[i] }} />{r.name}</span><b>{formatNumber(r.value)}</b></div>)}</div></div> : <div className="chart-empty"><Star size={20} /><span>Les colonnes « Notes 5 » à « Notes 1 » ne sont pas disponibles dans cette feuille.</span></div>}</article>}
-          {hasWeekly && <article className="chart-card rate-card"><div className="chart-head"><div><h3>Taux de décroché</h3><p>Évolution hebdomadaire</p></div><span className="chart-icon green-soft"><Activity size={17} /></span></div><ResponsiveContainer width="100%" height={205}><ComposedChart data={weeksChart} margin={{ top: 12, right: 8, left: -20, bottom: 0 }}><CartesianGrid stroke="#e8edf1" vertical={false} /><XAxis dataKey="shortWeek" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} minTickGap={25} /><YAxis domain={[0, 1]} tickFormatter={(v) => `${Math.round(v * 100)}%`} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} /><Tooltip formatter={(v: number) => formatPct(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Line connectNulls type="monotone" dataKey="answerRate" name="Taux de décroché" stroke="#4a8b70" strokeWidth={2.5} dot={false} activeDot={{ r: 4 }} /></ComposedChart></ResponsiveContainer></article>}
+          {hasQueue && <article className="chart-card queue-card"><div className="chart-head"><div><h3>Appels par file</h3><p>Files les plus sollicitées du fichier importé</p></div><span className="chart-icon orange-soft"><Headphones size={17} /></span></div><div className="bar-chart-wrap"><ResponsiveContainer width="100%" height={266}><BarChart data={queueChart} layout="vertical" margin={{ top: 2, right: 14, left: 10, bottom: 2 }} barCategoryGap={9}><CartesianGrid stroke="#e8edf1" horizontal={false} /><XAxis type="number" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} /><YAxis type="category" dataKey="name" width={150} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#657282' }} /><Tooltip formatter={(v: number) => formatNumber(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Bar isAnimationActive={false} barSize={9} dataKey="received" name="Présentés" fill="#28435e" radius={[0, 5, 5, 0]} /><Bar isAnimationActive={false} barSize={9} dataKey="answered" name="Répondus" fill="#d98261" radius={[0, 5, 5, 0]} /></BarChart></ResponsiveContainer></div></article>}
+          {hasWeekly && <article className="chart-card satisfaction-card"><div className="chart-head"><div><h3>Satisfaction client</h3><p>Répartition des notes valides</p></div><span className="chart-icon gold-soft"><Star size={17} /></span></div>{ratingData.length ? <div className="donut-wrap"><ResponsiveContainer width="58%" height={205}><PieChart><Pie isAnimationActive={false} data={ratingData} dataKey="value" nameKey="name" innerRadius={57} outerRadius={82} paddingAngle={3} stroke="none">{ratingData.map((_, i) => <Cell key={i} fill={COLORS[i]} />)}</Pie><Tooltip formatter={(v: number) => formatNumber(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /></PieChart></ResponsiveContainer><div className="rating-legend">{ratingData.map((r, i) => <div key={r.name}><span><i style={{ background: COLORS[i] }} />{r.name}</span><b>{formatNumber(r.value)}</b></div>)}</div></div> : <div className="chart-empty"><Star size={20} /><span>Les colonnes « Notes 5 » à « Notes 1 » ne sont pas disponibles dans cette feuille.</span></div>}</article>}
+          {hasWeekly && <article className="chart-card rate-card"><div className="chart-head"><div><h3>Taux de décroché</h3><p>Évolution hebdomadaire</p></div><span className="chart-icon green-soft"><Activity size={17} /></span></div><ResponsiveContainer width="100%" height={205}><ComposedChart data={weeksChart} margin={{ top: 12, right: 8, left: -20, bottom: 0 }}><CartesianGrid stroke="#e8edf1" vertical={false} /><XAxis dataKey="shortWeek" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} minTickGap={25} /><YAxis domain={[0, 1]} tickFormatter={(v) => `${Math.round(v * 100)}%`} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#8793a0' }} /><Tooltip formatter={(v: number) => formatPct(v)} contentStyle={{ border: '1px solid #e6eaee', borderRadius: 10, fontSize: 12 }} /><Line isAnimationActive={false} connectNulls type="monotone" dataKey="answerRate" name="Taux de décroché" stroke="#4a8b70" strokeWidth={3.5} dot={{ r: 3, fill: "#4a8b70", stroke: "#fff", strokeWidth: 1 }} activeDot={{ r: 4 }} /></ComposedChart></ResponsiveContainer></article>}
           {hasGeneric && !hasWeekly && <article className="chart-card generic-card"><div className="chart-head"><div><h3>Résumé des données importées</h3><p>Les graphiques affichent uniquement les champs reconnus</p></div><span className="chart-icon"><SlidersHorizontal size={17} /></span></div><div className="generic-list">{genericFiltered.slice(0, 8).map((r, i) => <div className="generic-row" key={`${r.period}-${i}`}><span>{r.date || r.period}</span><b>{r.label || r.service || r.group || 'Ligne'}</b><span>{r.received === null ? '—' : formatNumber(r.received)} présentés</span><span>{r.csat === null ? '—' : `${formatNumber(r.csat, 1)} CSAT`}</span></div>)}</div></article>}
         </section>
 
-        {hasWeekly && <section className="table-card"><div className="table-head"><div><h3>Détail hebdomadaire</h3><p>Valeurs issues de la feuille « Synthèse_hebdo »</p></div><span className="row-count">{formatNumber(visibleRows)} semaines</span></div><div className="table-scroll"><table><thead><tr><th>Semaine</th><th>Appels présentés</th><th>Répondus</th><th>Perdus</th><th>Décroché</th><th>CSAT</th><th>Notes CSAT</th></tr></thead><tbody>{weeklyFiltered.slice().reverse().slice(0, 12).map((r) => <tr key={r.week}><td><b>{r.week}</b></td><td>{formatNumber(r.received)}</td><td>{formatNumber(r.answered)}</td><td>{formatNumber(r.lost)}</td><td><span className={`rate-pill ${r.answerRate !== null && r.answerRate > 0.8 ? 'good' : ''}`}>{formatPct(r.answerRate)}</span></td><td>{r.csat === null ? '—' : `${formatNumber(r.csat, 2)} / 5`}</td><td>{formatNumber(r.csatCount)}</td></tr>)}</tbody></table></div></section>}
+        {hasWeekly && <section className="table-card"><div className="table-head"><div><h3>Détail hebdomadaire</h3><p>{data.weeklySource ? `Valeurs calculées depuis « ${data.weeklySource} »` : 'Valeurs issues de la feuille « Synthèse_hebdo »'}</p></div><span className="row-count">{formatNumber(visibleRows)} semaines</span></div><div className="table-scroll"><table><thead><tr><th>Semaine</th><th>Appels présentés</th><th>Répondus</th><th>Perdus</th><th>Décroché</th><th>CSAT</th><th>Notes CSAT</th></tr></thead><tbody>{weeklyFiltered.slice().reverse().slice(0, 12).map((r) => <tr key={r.week}><td><b>{r.week}</b></td><td>{formatNumber(r.received)}</td><td>{formatNumber(r.answered)}</td><td>{formatNumber(r.lost)}</td><td><span className={`rate-pill ${r.answerRate !== null && r.answerRate > 0.8 ? 'good' : ''}`}>{formatPct(r.answerRate)}</span></td><td>{r.csat === null ? '—' : `${formatNumber(r.csat, 2)} / 5`}</td><td>{formatNumber(r.csatCount)}</td></tr>)}</tbody></table></div></section>}
         <footer className="dashboard-footer"><span><ShieldCheck size={14} /> Les classeurs sont analysés localement et ne sont pas téléversés.</span><span>{data.sheetNames.length} feuilles détectées <i /> Import {data.loadedAt.toLocaleDateString('fr-FR')}</span></footer>
       </>}
     </main>
