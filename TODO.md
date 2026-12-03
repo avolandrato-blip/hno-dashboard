@@ -18,3 +18,8 @@
 - [x] Présenter les indicateurs et tendances sans surcharger l’écran, avec des états explicites pour l’absence de données ou de colonnes reconnues.
 - [x] Expliquer les champs nécessaires et les limites de rapprochement lorsqu’elles s’appliquent.
 - [x] Adapter la mise en page aux écrans de bureau et mobiles.
+
+## 5. Corriger la publication GitHub Pages — En cours
+- [ ] Compiler le site React/Vite et placer les fichiers de production dans `docs/`.
+- [ ] Charger les fichiers JavaScript, CSS et favicon correctement sous `/hno-dashboard/`.
+- [ ] Configurer la source Pages sur `main /docs`, puis vérifier le déploiement réel.
